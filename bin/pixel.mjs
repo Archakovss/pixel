@@ -493,10 +493,14 @@ try { PRICING = JSON.parse(readFileSync(PRICING_FILE, 'utf-8')) } catch { PRICIN
 function isPeakUtc(d = new Date()) {
   const day = d.getUTCDay()
   if (day === 0 || day === 6) return false
+  // Госпраздники КНР: peak-окно в эти дни не действует (официальный список Госсовета на 2026).
+  const iso = d.toISOString().slice(0, 10)
+  const hol = PRICING && Array.isArray(PRICING.peakHolidays) ? PRICING.peakHolidays : []
+  if (hol.includes(iso)) return false
   const h = d.getUTCHours() + d.getUTCMinutes() / 60
   return (h >= 1 && h < 4) || (h >= 6 && h < 10)
 }
-function priceOf(model, inT, outT) {
+function priceOf(model, inT, outT, cacheT) {
   const table = PRICING && PRICING.models
   if (!table) return null
   const m = String(model || '')
@@ -506,17 +510,23 @@ function priceOf(model, inT, outT) {
   // Новый формат: { peak, offPeak }. Старый { in, out } тоже примем — не ломаем файл.
   const p = entry && entry.peak ? (isPeakUtc() ? entry.peak : entry.offPeak) : entry
   if (!p || typeof p.in !== 'number' || typeof p.out !== 'number') return null
-  return (inT * p.in + outT * p.out) / 1e6
+  // Кэш-хит в Anthropic-формате идёт отдельно от input_tokens. Нет цены кэша — считаем
+  // его по обычной цене входа, то есть завышаем, но не занижаем.
+  const ci = Math.max(0, Number(cacheT) || 0)
+  const base = Math.max(0, inT - ci)
+  const cacheRate = typeof p.cacheIn === 'number' ? p.cacheIn : p.in
+  return (base * p.in + ci * cacheRate + outT * p.out) / 1e6
 }
 function resetRunUsage() {
   runUsage.in = 0; runUsage.out = 0; runUsage.calls = 0
-  runUsage.usd = 0; runUsage.usdKnown = true
+  runUsage.usd = 0; runUsage.usdKnown = true; runUsage.cache = 0
 }
-function addUsage(inT, outT) {
-  const i = Number(inT) || 0, o = Number(outT) || 0
+function addUsage(inT, outT, cacheT) {
+  const i = Number(inT) || 0, o = Number(outT) || 0, c = Number(cacheT) || 0
   if (!i && !o) return
   runUsage.in += i; runUsage.out += o; runUsage.calls++
-  const usd = priceOf(MODEL, i, o)
+  if (c) runUsage.cache = (runUsage.cache || 0) + c
+  const usd = priceOf(MODEL, i, o, c)
   if (usd == null) runUsage.usdKnown = false
   else runUsage.usd += usd
   health.tokens_in = (health.tokens_in || 0) + i
@@ -524,8 +534,9 @@ function addUsage(inT, outT) {
   try {
     writeFileSync(USAGE_FILE, JSON.stringify({
       at: new Date().toISOString(), model: MODEL, in: i, out: o,
+      cache_in: c || 0,
       usd: usd == null ? null : Number(usd.toFixed(6)),
-      run_in: runUsage.in, run_out: runUsage.out,
+      run_in: runUsage.in, run_out: runUsage.out, run_cache: runUsage.cache || 0,
       run_usd: runUsage.usdKnown ? Number(runUsage.usd.toFixed(6)) : null,
       cwd: CWD,
     }) + '\n', { flag: 'a', encoding: 'utf-8' })
@@ -568,6 +579,43 @@ function interruptedRun() {
     if (!(ageH >= 0) || ageH > 24) return null
     return { ...run, ageH }
   } catch { return null }
+}
+
+// ── импорт чужой сессии (29.11, приём от Pax) ────────────────
+// Человек пришёл с Claude Code или Codex — продолжаем его разговор, а не начинаем заново.
+// --resume-from <файл> принимает jsonl Claude Code/Codex и обычный массив messages.
+function importTranscript(file) {
+  const out = []
+  let raw = ''
+  try { raw = readFileSync(file, 'utf-8') } catch (e) { return { out, err: 'нет файла: ' + file } }
+  const push = (role, content) => {
+    if (role !== 'user' && role !== 'assistant') return
+    let text = content
+    if (Array.isArray(text)) {
+      text = text.filter((b) => b && (b.type === 'text' || typeof b.text === 'string'))
+        .map((b) => b.text || '').join('\n')
+    }
+    if (typeof text !== 'string' || !text.trim()) return
+    // Служебные вставки (tool_result, system-reminder) — не разговор, пропускаем.
+    if (/^\[?(tool_result|system-reminder)/i.test(text.trim())) return
+    out.push({ role, content: text.length > 8000 ? text.slice(0, 8000) + '…[обрезано]' : text })
+  }
+  if (/\.jsonl$/i.test(file)) {
+    for (const line of raw.split('\n')) {
+      const l = line.trim(); if (!l) continue
+      let o; try { o = JSON.parse(l) } catch { continue }
+      const msg = o && o.message
+      if (msg && msg.role) push(msg.role, msg.content)
+      else if (o && (o.type === 'user' || o.type === 'assistant')) push(o.type, o.content || o.text)
+    }
+  } else {
+    try {
+      const arr = JSON.parse(raw)
+      const list = Array.isArray(arr) ? arr : (arr.messages || [])
+      for (const m of list) if (m && m.role) push(m.role, m.content)
+    } catch (e) { return { out, err: 'не разобрал JSON: ' + e.message } }
+  }
+  return { out }
 }
 
 // ── чекпоинт правок и откат ──────────────────────────────────
@@ -718,7 +766,7 @@ async function chat(messages, attempt = 0, label = '', maxTokens = MAX_TOKENS) {
     }
     const rd = r.body.getReader(), dec = new TextDecoder()
     let buf = '', full = '', stop = null, streamErr = null
-    let usageIn = 0, usageOut = 0
+    let usageIn = 0, usageOut = 0, usageCache = 0
     const nativeCalls = []
     while (true) {
       const { done, value } = await rd.read()
@@ -751,10 +799,13 @@ async function chat(messages, attempt = 0, label = '', maxTokens = MAX_TOKENS) {
           } else if (ev.type === 'message_start' && ev.message && ev.message.usage) {
             // Входные токены приходят один раз в начале сообщения.
             usageIn = Number(ev.message.usage.input_tokens) || usageIn
+            // Кэш-хит биллится по отдельной, гораздо меньшей цене — учитываем отдельно.
+            usageCache = Number(ev.message.usage.cache_read_input_tokens) || usageCache
           } else if (ev.type === 'message_delta' && ev.usage) {
             usageOut = Number(ev.usage.output_tokens) || usageOut
             // Шлюз DeepSeek может не отдать input_tokens в message_start — берём и здесь.
             if (!usageIn) usageIn = Number(ev.usage.input_tokens) || usageIn
+            usageCache = Number(ev.usage.cache_read_input_tokens) || usageCache
           } else if (ev.type === 'message_delta' && ev.delta && ev.delta.stop_reason) {
             stop = ev.delta.stop_reason
           } else if (ev.type === 'error') {
@@ -767,7 +818,7 @@ async function chat(messages, attempt = 0, label = '', maxTokens = MAX_TOKENS) {
     const elapsed = Date.now() - t0
     touch()
     health.requests_total++
-    addUsage(usageIn, usageOut)
+    addUsage(usageIn, usageOut, usageCache)
     cbOnSuccess()
     if (stop === 'max_tokens') health.requests_truncated++
     
@@ -1949,6 +2000,22 @@ if (PIXEL_CMD) {
 }
 
 const input = rl.createInterface({ input: stdin, output: stdout, terminal: true, prompt: '' })
+
+// --resume-from: подхват сессии из другого харнеса (до загрузки своей истории поверх).
+const _rfIdx = process.argv.indexOf('--resume-from')
+if (_rfIdx > -1) {
+  const _rfPath = process.argv[_rfIdx + 1]
+  if (!_rfPath) process.stdout.write(YEL + '--resume-from: не указан файл' + R + '\n')
+  else {
+    const { out, err } = importTranscript(_rfPath)
+    if (err) process.stdout.write(YEL + 'импорт: ' + err + R + '\n')
+    else if (!out.length) process.stdout.write(YEL + 'импорт: в файле нет реплик user/assistant' + R + '\n')
+    else {
+      commit(hist.concat(out))
+      process.stdout.write(D + `⇄ импортировано ${out.length} сообщений из ${basename(_rfPath)}` + R + '\n')
+    }
+  }
+}
 
 // Восстановление разговора после падения/рестарта (11.11).
 if (!process.env.YADRO_TASK) {
