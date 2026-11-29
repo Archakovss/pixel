@@ -127,6 +127,40 @@ function cbEffectiveModel() {
 let CWD = process.env.YADRO_CWD || process.cwd() || '/root/orencode'
 try { if (CWD === '/' || !existsSync(CWD)) CWD = '/root/orencode' } catch { CWD = '/root/orencode' }
 
+// ── песочница исполнения (29.11, приём от Pax) ───────────────
+// Пиксель ставится чужой установкой curl|bash и гоняет bash под root — на хосте это
+// «что угодно с системой». bwrap: корень read-only, на запись только рабочая папка,
+// /tmp и кэши инструментов, отдельный PID-namespace, без наследования сессии.
+// По умолчанию OFF — поведение прежнее. Включается YADRO_SANDBOX=1 или флагом --sandbox.
+const SANDBOX = process.env.YADRO_SANDBOX === '1' || process.argv.includes('--sandbox')
+const BWRAP_BIN = '/usr/bin/bwrap'
+function sandboxInvocation(cmd) {
+  if (!SANDBOX) return { file: '/bin/bash', args: ['-c', cmd] }
+  if (!existsSync(BWRAP_BIN)) {
+    return { file: '/bin/bash', args: ['-c', cmd], warn: 'песочница запрошена, но bwrap не найден — команда идёт без неё' }
+  }
+  const extra = []
+  for (const p of ['/root/.cache', '/root/.npm', '/root/.config', '/root/.local']) {
+    try { if (existsSync(p)) extra.push('--bind', p, p) } catch {}
+  }
+  return {
+    file: BWRAP_BIN,
+    args: [
+      '--ro-bind', '/', '/',
+      '--dev', '/dev',
+      '--proc', '/proc',
+      '--tmpfs', '/tmp',
+      '--bind', CWD, CWD,
+      ...extra,
+      '--chdir', CWD,
+      '--unshare-pid',
+      '--die-with-parent',
+      '--new-session',
+      '/bin/bash', '-c', cmd,
+    ],
+  }
+}
+
 // ── системный промпт ──────────────────────────────────────────
 // Правила проекта читаем из AGENTS.md — как Claude Code читает CLAUDE.md.
 // Раньше всё было вшито в SYS: чтобы поменять правило, приходилось править код.
@@ -872,8 +906,10 @@ async function runBash(cmd) {
       + 'Только свои проекты: Ядро, fridaybot, switchnote, beep, VPN.'
   }
   beginWork()
+  const inv = sandboxInvocation(cmd)
+  if (inv.warn) process.stdout.write(YEL + inv.warn + R + '\n')
   return new Promise((res) => {
-    const child = spawn('/bin/bash', ['-c', cmd], { cwd: CWD, timeout: BASH_TIMEOUT })
+    const child = spawn(inv.file, inv.args, { cwd: CWD, timeout: BASH_TIMEOUT })
     let out = '', err = ''
     child.stdout.on('data', (d) => { out += d.toString('utf-8') })
     child.stderr.on('data', (d) => { err += d.toString('utf-8') })
