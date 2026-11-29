@@ -131,8 +131,9 @@ try { if (CWD === '/' || !existsSync(CWD)) CWD = '/root/orencode' } catch { CWD 
 // Пиксель ставится чужой установкой curl|bash и гоняет bash под root — на хосте это
 // «что угодно с системой». bwrap: корень read-only, на запись только рабочая папка,
 // /tmp и кэши инструментов, отдельный PID-namespace, без наследования сессии.
-// По умолчанию OFF — поведение прежнее. Включается YADRO_SANDBOX=1 или флагом --sandbox.
-const SANDBOX = process.env.YADRO_SANDBOX === '1' || process.argv.includes('--sandbox')
+// По умолчанию ON: Пиксель ставится чужой curl|bash и гоняет bash под root — без изоляции
+// это не гипотетический риск. Выключить: YADRO_SANDBOX=0 или флаг --no-sandbox.
+const SANDBOX = !(process.env.YADRO_SANDBOX === '0' || process.argv.includes('--no-sandbox'))
 const BWRAP_BIN = '/usr/bin/bwrap'
 function sandboxInvocation(cmd) {
   if (!SANDBOX) return { file: '/bin/bash', args: ['-c', cmd] }
