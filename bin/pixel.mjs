@@ -35,7 +35,7 @@ const AUTHZ = 'Bearer ' + defaultGatewayToken()
 const MODEL_FILE = join(ROOT, 'data', 'yadro-model.txt')
 let MODEL = process.env.YADRO_MODEL
   || (existsSync(MODEL_FILE) ? readFileSync(MODEL_FILE, 'utf-8').trim() : '')
-  || 'deepseek/deepseek-v4-pro'
+  || 'deepseek-v4-pro'
 
 // ── сессия: история переживает падение процесса (11.11) ──────
 // Раньше hist жил только в памяти: watchdog, падение node или рестарт
@@ -52,7 +52,7 @@ const CHECKPOINT_ENABLED = process.env.YADRO_CHECKPOINT !== '0'
 
 // ── учёт токенов по прогону ──────────────────────────────────
 const USAGE_FILE = join(ROOT, 'data', 'yadro-usage.jsonl')
-const runUsage = { in: 0, out: 0, calls: 0 }
+const runUsage = { in: 0, out: 0, calls: 0, usd: 0, usdKnown: true }
 
 // ── нативный tool calling (опция, по умолчанию выключено) ────
 // XML-протокол рвётся на stop=max_tokens: блок обрывается посередине и парсер
@@ -79,7 +79,7 @@ const TOOL_DEFS = [
   { name: 'todo', description: 'План работы: set/done/show', input_schema: { type: 'object', properties: { action: { type: 'string' }, items: { type: 'array', items: { type: 'string' } }, index: { type: 'number' } }, required: ['action'] } },
   { name: 'delegate', description: 'Отдать тяжёлую подзадачу агенту с чистым контекстом', input_schema: { type: 'object', properties: { task: { type: 'string' }, chart: { type: 'string' }, cwd: { type: 'string' }, max_steps: { type: 'number' } }, required: ['task'] } },
 ]
-const FALLBACK_MODEL = process.env.YADRO_FALLBACK_MODEL || 'deepseek/deepseek-flash'
+const FALLBACK_MODEL = process.env.YADRO_FALLBACK_MODEL || 'deepseek-flash'
 const CB_THRESHOLD = parseInt(process.env.YADRO_CB_THRESHOLD || '3', 10)
 const CB_COOLDOWN_MS = parseInt(process.env.YADRO_CB_COOLDOWN_MS || '60000', 10)
 const MAX_TOKENS = parseInt(process.env.YADRO_MAX_TOKENS || '8000', 10)
@@ -136,7 +136,9 @@ function agentsDocs() {
   const seen = new Set()
   const parts = []
   // PIXEL.md идёт последним: его правила перекрывают общие (роль, аудит, проактивность).
-  for (const p of [join(CWD, 'AGENTS.md'), '/root/orencode/AGENTS.md', join(ROOT, 'AGENTS.md'),
+  // CLAUDE.md читаем тоже (29.11, приём от Pax): кто пришёл с Claude Code — работает без переделки.
+  for (const p of [join(CWD, 'AGENTS.md'), join(CWD, 'CLAUDE.md'), '/root/orencode/AGENTS.md',
+                   '/root/orencode/CLAUDE.md', join(ROOT, 'AGENTS.md'),
                    join(CWD, 'PIXEL.md'), '/root/orencode/PIXEL.md']) {
     if (seen.has(p) || !existsSync(p)) continue
     seen.add(p)
@@ -145,7 +147,7 @@ function agentsDocs() {
       if (t) parts.push('--- ' + p + ' ---\n' + clip(t, 4000))
     } catch (_) { /* нет файла — не критично */ }
   }
-  const text = parts.length ? '\n\nПРАВИЛА ПРОЕКТА (AGENTS.md + PIXEL.md, PIXEL.md приоритетнее):\n' + parts.join('\n\n') : ''
+  const text = parts.length ? '\n\nПРАВИЛА ПРОЕКТА (AGENTS.md + CLAUDE.md + PIXEL.md, PIXEL.md приоритетнее):\n' + parts.join('\n\n') : ''
   _agentsCache = { cwd: CWD, text }
   return text
 }
@@ -445,19 +447,52 @@ function loadSession() {
 }
 
 // ── учёт токенов (11.11) ──────────────────────────────────────
-function resetRunUsage() { runUsage.in = 0; runUsage.out = 0; runUsage.calls = 0 }
+// Цена в деньгах (29.11, приём от Pax): из того же SSE-usage. Прайс — файлом
+// data/yadro-pricing.json, не в коде: обновился тариф — правится файл.
+// Нет файла или модели в нём — цену не выдумываем, пишем «нет прайса».
+const PRICING_FILE = join(ROOT, 'data', 'yadro-pricing.json')
+let PRICING = null
+try { PRICING = JSON.parse(readFileSync(PRICING_FILE, 'utf-8')) } catch { PRICING = null }
+function priceOf(model, inT, outT) {
+  const table = PRICING && PRICING.models
+  if (!table) return null
+  const m = String(model || '')
+  const key = Object.keys(table).find((k) => m === k || m.endsWith('/' + k) || m.includes(k))
+  if (!key) return null
+  const p = table[key]
+  if (!p || typeof p.in !== 'number' || typeof p.out !== 'number') return null
+  return (inT * p.in + outT * p.out) / 1e6
+}
+function resetRunUsage() {
+  runUsage.in = 0; runUsage.out = 0; runUsage.calls = 0
+  runUsage.usd = 0; runUsage.usdKnown = true
+}
 function addUsage(inT, outT) {
   const i = Number(inT) || 0, o = Number(outT) || 0
   if (!i && !o) return
   runUsage.in += i; runUsage.out += o; runUsage.calls++
+  const usd = priceOf(MODEL, i, o)
+  if (usd == null) runUsage.usdKnown = false
+  else runUsage.usd += usd
   health.tokens_in = (health.tokens_in || 0) + i
   health.tokens_out = (health.tokens_out || 0) + o
   try {
     writeFileSync(USAGE_FILE, JSON.stringify({
       at: new Date().toISOString(), model: MODEL, in: i, out: o,
-      run_in: runUsage.in, run_out: runUsage.out, cwd: CWD,
+      usd: usd == null ? null : Number(usd.toFixed(6)),
+      run_in: runUsage.in, run_out: runUsage.out,
+      run_usd: runUsage.usdKnown ? Number(runUsage.usd.toFixed(6)) : null,
+      cwd: CWD,
     }) + '\n', { flag: 'a', encoding: 'utf-8' })
   } catch {}
+}
+
+function printRunSummary() {
+  // Цена прогона одной строкой — планка «балл + стоимость» без Ядра.
+  if (!runUsage.calls) return
+  const tk = `${runUsage.in}→${runUsage.out} ток`
+  const money = runUsage.usdKnown ? ` · ~$${runUsage.usd.toFixed(4)}` : ' · цена: нет прайса'
+  process.stdout.write(RD + `[прогон] ${tk}${money}` + R + '\n')
 }
 
 // ── чекпоинт правок и откат ──────────────────────────────────
@@ -643,6 +678,8 @@ async function chat(messages, attempt = 0, label = '', maxTokens = MAX_TOKENS) {
             usageIn = Number(ev.message.usage.input_tokens) || usageIn
           } else if (ev.type === 'message_delta' && ev.usage) {
             usageOut = Number(ev.usage.output_tokens) || usageOut
+            // Шлюз DeepSeek может не отдать input_tokens в message_start — берём и здесь.
+            if (!usageIn) usageIn = Number(ev.usage.input_tokens) || usageIn
           } else if (ev.type === 'message_delta' && ev.delta && ev.delta.stop_reason) {
             stop = ev.delta.stop_reason
           } else if (ev.type === 'error') {
@@ -1500,6 +1537,7 @@ async function handle(text) {
       if (out) process.stdout.write('\n' + (needs ? (L + '── нужен твой ответ ──' + R + '\n') : '') + out + '\n\n')
       msgs.push({ role: 'assistant', content: r.text })
       commit(msgs)
+      printRunSummary()
       return
     }
     
@@ -1590,6 +1628,7 @@ async function handle(text) {
   }
   
   commit(msgs)
+  printRunSummary()
   if (stopped) process.stdout.write(RD + stopped + R + ' — контекст сохранён, скажи «продолжай»\n')
   else process.stdout.write(YEL + 'остановился на шаге ' + MAX_STEPS + ' (потолок YADRO_MAX_STEPS) — скажи «продолжай»' + R + '\n')
 }
