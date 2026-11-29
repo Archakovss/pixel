@@ -488,13 +488,23 @@ function loadSession() {
 const PRICING_FILE = join(ROOT, 'data', 'yadro-pricing.json')
 let PRICING = null
 try { PRICING = JSON.parse(readFileSync(PRICING_FILE, 'utf-8')) } catch { PRICING = null }
+// Peak DeepSeek: 01:00–04:00 и 06:00–10:00 UTC, пн–пт (китайские госпраздники считаем буднями).
+// Off-peak вдвое дешевле, включая выходные. Считаем по своим часам, а не по чужому счёту.
+function isPeakUtc(d = new Date()) {
+  const day = d.getUTCDay()
+  if (day === 0 || day === 6) return false
+  const h = d.getUTCHours() + d.getUTCMinutes() / 60
+  return (h >= 1 && h < 4) || (h >= 6 && h < 10)
+}
 function priceOf(model, inT, outT) {
   const table = PRICING && PRICING.models
   if (!table) return null
   const m = String(model || '')
   const key = Object.keys(table).find((k) => m === k || m.endsWith('/' + k) || m.includes(k))
   if (!key) return null
-  const p = table[key]
+  const entry = table[key]
+  // Новый формат: { peak, offPeak }. Старый { in, out } тоже примем — не ломаем файл.
+  const p = entry && entry.peak ? (isPeakUtc() ? entry.peak : entry.offPeak) : entry
   if (!p || typeof p.in !== 'number' || typeof p.out !== 'number') return null
   return (inT * p.in + outT * p.out) / 1e6
 }
@@ -1951,11 +1961,11 @@ if (!process.env.YADRO_TASK) {
   if (prev) {
     const mins = Math.max(1, Math.round(prev.ageH * 60))
     process.stdout.write(YEL + `⚠ прошлый прогон оборвался${prev.crash ? ' (' + prev.crash + ')' : ''} на шаге ${prev.last_step || '?'}, ${mins} мин назад — история сохранена` + R + '\n')
-    if (process.env.YADRO_RESUME === '1') {
+    if (process.env.YADRO_RESUME !== '0') {
       hist.push({ role: 'user', content: `[Продолжи прерванный прогон с шага ${prev.last_step || 1}. Сначала проверь, что уже сделано, не переделывай вслепую.]` })
-      process.stdout.write(D + '↻ продолжаю прерванный прогон (YADRO_RESUME=1)' + R + '\n')
+      process.stdout.write(D + '↻ продолжаю прерванный прогон (выключить: YADRO_RESUME=0)' + R + '\n')
     } else {
-      process.stdout.write(D + 'продолжить: запусти с YADRO_RESUME=1 или просто скажи «продолжай»' + R + '\n')
+      process.stdout.write(D + 'продолжить: скажи «продолжай» (авто-продолжение выключено YADRO_RESUME=0)' + R + '\n')
     }
   }
 }
