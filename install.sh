@@ -35,6 +35,12 @@ fi
 for t in curl git python3; do
     if command -v "$t" >/dev/null 2>&1; then ok "$t"; else bad "$t не найден"; fail=1; fi
 done
+# Песочница исполнения: без bwrap Пиксель работает, но без изоляции bash.
+if command -v bwrap >/dev/null 2>&1; then
+    ok "bubblewrap $(bwrap --version 2>/dev/null | awk '{print $2}')"
+else
+    note "bubblewrap нет — песочница (YADRO_SANDBOX=1) будет недоступна: apt install bubblewrap"
+fi
 if [ "$fail" = "1" ]; then
     printf '\n%sУстановка остановлена.%s Поставь недостающее и запусти снова.\n\n' "$C_BAD" "$C_R"
     exit 1

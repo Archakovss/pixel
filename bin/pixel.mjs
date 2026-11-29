@@ -529,6 +529,36 @@ function printRunSummary() {
   process.stdout.write(RD + `[прогон] ${tk}${money}` + R + '\n')
 }
 
+// ── журнал шагов прогона (29.11) ─────────────────────────────
+// Сессия хранит историю, но не говорит, на каком шаге прогон оборвался.
+// События пишем отдельным jsonl: при старте видно «упал на шаге N», а не чистый лист.
+const STEP_LOG_FILE = join(ROOT, 'data', `yadro-steps-${SESSION_ID}.jsonl`)
+let runActive = false
+let runStep = 0
+function stepLog(obj) {
+  try {
+    writeFileSync(STEP_LOG_FILE, JSON.stringify({ at: new Date().toISOString(), pid: process.pid, ...obj }) + '\n', { flag: 'a', encoding: 'utf-8' })
+  } catch {}
+}
+function interruptedRun() {
+  try {
+    if (!existsSync(STEP_LOG_FILE)) return null
+    const lines = readFileSync(STEP_LOG_FILE, 'utf-8').trim().split('\n').slice(-500)
+    let run = null
+    for (const l of lines) {
+      let e; try { e = JSON.parse(l) } catch { continue }
+      if (e.event === 'run_start') run = { ...e }
+      else if (e.event === 'run_end') run = null
+      else if (run && e.event === 'step') run.last_step = e.n
+      else if (run && e.event === 'run_crash') { run.crash = e.reason || 'crash'; if (e.n) run.last_step = e.n }
+    }
+    if (!run) return null
+    const ageH = (Date.now() - new Date(run.at).getTime()) / 3600000
+    if (!(ageH >= 0) || ageH > 24) return null
+    return { ...run, ageH }
+  } catch { return null }
+}
+
 // ── чекпоинт правок и откат ──────────────────────────────────
 // `git stash create` делает снимок рабочего дерева, НЕ трогая его и не создавая
 // запись в stash-листе. Откат — checkout снимка + удаление появившихся после него
@@ -1484,12 +1514,16 @@ async function handle(text) {
   checkpointDone = false
   resetRunUsage()
   health.waiting_for_human = false
+  runActive = true; runStep = 0
+  stepLog({ event: 'run_start', model: MODEL, sandbox: SANDBOX, prompt: String(text || '').slice(0, 160) })
   let msgs = await manageContext(hist.concat([{ role: 'user', content: text }]))
   const cap = MAX_STEPS > 0 ? MAX_STEPS : Infinity
   let step = 0
   let stopped = ''
   
   for (; step < cap; step++) {
+    runStep = step + 1
+    stepLog({ event: 'step', n: runStep, ctx: msgs.length })
     if (INTERRUPTED) { stopped = 'прервано (Ctrl+C)'; break }
     
     const isToolStep = msgs[msgs.length - 1].role === 'user' && /tool-call оборван|Повтори вызов/i.test(msgs[msgs.length - 1].content)
@@ -1574,6 +1608,8 @@ async function handle(text) {
       msgs.push({ role: 'assistant', content: r.text })
       commit(msgs)
       printRunSummary()
+      runActive = false
+      stepLog({ event: 'run_end', steps: runStep, reason: 'answered', tok_in: runUsage.in, tok_out: runUsage.out, usd: runUsage.usdKnown ? Number(runUsage.usd.toFixed(6)) : null })
       return
     }
     
@@ -1665,6 +1701,8 @@ async function handle(text) {
   
   commit(msgs)
   printRunSummary()
+  runActive = false
+  stepLog({ event: 'run_end', steps: step, reason: stopped || 'max_steps', tok_in: runUsage.in, tok_out: runUsage.out, usd: runUsage.usdKnown ? Number(runUsage.usd.toFixed(6)) : null })
   if (stopped) process.stdout.write(RD + stopped + R + ' — контекст сохранён, скажи «продолжай»\n')
   else process.stdout.write(YEL + 'остановился на шаге ' + MAX_STEPS + ' (потолок YADRO_MAX_STEPS) — скажи «продолжай»' + R + '\n')
 }
@@ -1848,6 +1886,7 @@ function pixDoctor() {
   const key = process.env.PIXEL_PROVIDER_KEY_FILE || `${process.env.HOME}/.pixel/provider.key`
   say(existsSync(key), 'ключ провайдера', key)
   say(!!sh('command -v psql'), 'postgres', 'для восстановления БД')
+  say(!!sh('command -v bwrap'), 'bubblewrap', 'песочница (YADRO_SANDBOX=1)')
   say(!!sh('command -v pm2'), 'pm2', 'процессы Ядра')
   say(!!sh('command -v nginx'), 'nginx', 'сайты')
   say(!!sh('command -v tmux'), 'tmux', 'не обязателен локально')
@@ -1906,6 +1945,18 @@ if (!process.env.YADRO_TASK) {
   if (restored) process.stdout.write(D + `↺ сессия восстановлена: ${restored} сообщений (` + basename(SESSION_FILE) + ')' + R + '\n')
   const cp = existsSync(CHECKPOINT_FILE) ? (() => { try { const r = JSON.parse(readFileSync(CHECKPOINT_FILE, 'utf-8')); return r } catch { return null } })() : null
   if (cp && cp.sha) process.stdout.write(D + `⟲ есть чекпоинт от ${cp.at}: /undo вернёт файлы` + R + '\n')
+  // Журнал шагов: прошлый прогон оборвался — говорим прямо, а не с чистого листа.
+  const prev = interruptedRun()
+  if (prev) {
+    const mins = Math.max(1, Math.round(prev.ageH * 60))
+    process.stdout.write(YEL + `⚠ прошлый прогон оборвался${prev.crash ? ' (' + prev.crash + ')' : ''} на шаге ${prev.last_step || '?'}, ${mins} мин назад — история сохранена` + R + '\n')
+    if (process.env.YADRO_RESUME === '1') {
+      hist.push({ role: 'user', content: `[Продолжи прерванный прогон с шага ${prev.last_step || 1}. Сначала проверь, что уже сделано, не переделывай вслепую.]` })
+      process.stdout.write(D + '↻ продолжаю прерванный прогон (YADRO_RESUME=1)' + R + '\n')
+    } else {
+      process.stdout.write(D + 'продолжить: запусти с YADRO_RESUME=1 или просто скажи «продолжай»' + R + '\n')
+    }
+  }
 }
 
 // ── watchdog: зависание ТОЛЬКО активной работы → форс-выход ──
@@ -1925,6 +1976,7 @@ const watchdog = setInterval(() => {
   if (inFlight && Date.now() - lastActivity > HEALTH_TIMEOUT) {
     logLine(`${new Date().toISOString()} WATCHDOG terminal hung >${HEALTH_TIMEOUT}ms (in-flight), forcing exit(1)`)
     process.stdout.write(RD + `\n⚠ терминал завис >${Math.round(HEALTH_TIMEOUT / 1000)}с — перезапуск…` + R + '\n')
+    stepLog({ event: 'run_crash', reason: 'watchdog', n: runStep })
     process.exit(1)
   }
 }, Math.min(10000, HEALTH_TIMEOUT / 2))
